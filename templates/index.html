@@ -1,0 +1,368 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>SQLens — Query Explainer & Optimizer</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+  <script src="https://cdn.jsdelivr.net/npm/d3@7.9.0/dist/d3.min.js"></script>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+
+<div class="layout">
+
+  <!-- LEFT SIDEBAR -->
+  <aside class="sidebar">
+    <div class="logo">
+      <span class="logo-sq">SQL</span><span class="logo-ens">ens</span>
+      <span class="logo-tag">query explainer</span>
+    </div>
+
+    <div class="sidebar-section">
+      <div class="sidebar-label">Schema</div>
+      {% for table in schema %}
+      <div class="schema-table">
+        <div class="schema-table-header">
+          <span class="schema-table-name">{{ table.table }}</span>
+          <span class="schema-row-count">{{ "{:,}".format(table.row_count) }} rows</span>
+        </div>
+        <div class="schema-cols">
+          {% for col in table.columns %}
+          <div class="schema-col">
+            <span class="col-name {% if col.pk %}col-pk{% endif %}{% if col.indexed %} col-indexed{% endif %}">
+              {{ col.name }}
+            </span>
+            <span class="col-type">{{ col.type }}</span>
+            {% if col.pk %}<span class="col-badge pk">PK</span>{% endif %}
+            {% if col.indexed and not col.pk %}<span class="col-badge idx">IDX</span>{% endif %}
+          </div>
+          {% endfor %}
+        </div>
+      </div>
+      {% endfor %}
+    </div>
+
+    <div class="sidebar-section">
+      <div class="sidebar-label">Sample Queries</div>
+      {% for q in sample_queries %}
+      <button class="sample-btn" onclick="loadSample({{ loop.index0 }})">
+        {{ q.label }}
+      </button>
+      {% endfor %}
+    </div>
+  </aside>
+
+  <!-- MAIN PANEL -->
+  <main class="main">
+
+    <!-- Query editor -->
+    <div class="editor-panel">
+      <div class="editor-header">
+        <span class="editor-label">SQL Query</span>
+        <div class="editor-actions">
+          <button class="btn-clear" onclick="clearEditor()">Clear</button>
+          <button class="btn-run" id="runBtn" onclick="runQuery()">
+            <span class="run-icon">▶</span> Run Query
+          </button>
+        </div>
+      </div>
+      <textarea id="queryEditor" class="query-editor" placeholder="SELECT * FROM users WHERE..." spellcheck="false"></textarea>
+      <div class="editor-footer">
+        <span id="statusMsg" class="status-msg"></span>
+        <span class="kbd-hint">Ctrl+Enter to run</span>
+      </div>
+    </div>
+
+    <!-- Results area (hidden until query runs) -->
+    <div id="results" class="results hidden">
+
+      <!-- Stats bar -->
+      <div class="stats-bar">
+        <div class="stat-pill">
+          <span class="stat-label">Execution</span>
+          <span class="stat-val" id="statTime">—</span>
+        </div>
+        <div class="stat-pill">
+          <span class="stat-label">Rows</span>
+          <span class="stat-val" id="statRows">—</span>
+        </div>
+        <div class="stat-pill">
+          <span class="stat-label">Plan Nodes</span>
+          <span class="stat-val" id="statNodes">—</span>
+        </div>
+        <div class="stat-pill">
+          <span class="stat-label">Suggestions</span>
+          <span class="stat-val" id="statSuggestions">—</span>
+        </div>
+      </div>
+
+      <!-- Tabs -->
+      <div class="tabs">
+        <button class="tab active" onclick="switchTab('plan')">Execution Plan</button>
+        <button class="tab" onclick="switchTab('explain')">Plain English</button>
+        <button class="tab" onclick="switchTab('suggestions')">Suggestions <span id="suggBadge" class="badge hidden"></span></button>
+        <button class="tab" onclick="switchTab('data')">Results</button>
+      </div>
+
+      <!-- Plan tab -->
+      <div id="tab-plan" class="tab-content active">
+        <div class="plan-legend">
+          <span class="legend-item"><span class="dot scan"></span>Full Scan</span>
+          <span class="legend-item"><span class="dot index"></span>Index</span>
+          <span class="legend-item"><span class="dot sort"></span>Sort/Temp</span>
+          <span class="legend-item"><span class="dot subquery"></span>Subquery</span>
+        </div>
+        <div id="planRaw" class="plan-raw"></div>
+        <div id="planViz" class="plan-viz"></div>
+      </div>
+
+      <!-- Explain tab -->
+      <div id="tab-explain" class="tab-content">
+        <div class="explanation-box">
+          <div class="explain-icon">⚙</div>
+          <p id="explanationText" class="explanation-text"></p>
+        </div>
+      </div>
+
+      <!-- Suggestions tab -->
+      <div id="tab-suggestions" class="tab-content">
+        <div id="suggestionsList" class="suggestions-list"></div>
+      </div>
+
+      <!-- Data tab -->
+      <div id="tab-data" class="tab-content">
+        <div class="table-wrap">
+          <table id="dataTable" class="data-table"></table>
+        </div>
+      </div>
+
+    </div>
+
+    <div id="errorBox" class="error-box hidden"></div>
+
+  </main>
+</div>
+
+<script>
+const SAMPLES = {{ sample_queries | tojson }};
+let currentData = null;
+
+// --- Load sample query ---
+function loadSample(i) {
+  document.getElementById('queryEditor').value = SAMPLES[i].sql;
+  clearResults();
+}
+
+function clearEditor() {
+  document.getElementById('queryEditor').value = '';
+  clearResults();
+}
+
+function clearResults() {
+  document.getElementById('results').classList.add('hidden');
+  document.getElementById('errorBox').classList.add('hidden');
+  document.getElementById('statusMsg').textContent = '';
+}
+
+// --- Keyboard shortcut ---
+document.getElementById('queryEditor').addEventListener('keydown', e => {
+  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') runQuery();
+});
+
+// --- Run query ---
+async function runQuery() {
+  const query = document.getElementById('queryEditor').value.trim();
+  if (!query) return;
+
+  const btn = document.getElementById('runBtn');
+  const status = document.getElementById('statusMsg');
+  btn.classList.add('loading');
+  btn.textContent = 'Analyzing...';
+  status.textContent = '';
+  document.getElementById('errorBox').classList.add('hidden');
+  document.getElementById('results').classList.add('hidden');
+
+  try {
+    const res = await fetch('/api/analyze', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ query }),
+    });
+    const data = await res.json();
+
+    if (data.error) throw new Error(data.error);
+
+    currentData = data;
+    renderResults(data);
+
+  } catch (err) {
+    const box = document.getElementById('errorBox');
+    box.textContent = '⚠ ' + err.message;
+    box.classList.remove('hidden');
+  } finally {
+    btn.classList.remove('loading');
+    btn.innerHTML = '<span class="run-icon">▶</span> Run Query';
+  }
+}
+
+// --- Render all results ---
+function renderResults(data) {
+  // Stats bar
+  document.getElementById('statTime').textContent = data.stats.execution_ms + 'ms';
+  document.getElementById('statRows').textContent = data.results.row_count.toLocaleString();
+  document.getElementById('statNodes').textContent = data.plan.length;
+  document.getElementById('statSuggestions').textContent = data.suggestions.length;
+
+  const badge = document.getElementById('suggBadge');
+  if (data.suggestions.length > 0) {
+    badge.textContent = data.suggestions.length;
+    badge.classList.remove('hidden');
+  } else {
+    badge.classList.add('hidden');
+  }
+
+  // Plan
+  renderPlan(data.plan, data.tree);
+
+  // Explanation
+  document.getElementById('explanationText').textContent = data.explanation;
+
+  // Suggestions
+  renderSuggestions(data.suggestions);
+
+  // Data table
+  renderTable(data.results);
+
+  document.getElementById('results').classList.remove('hidden');
+  switchTab('plan');
+}
+
+// --- Plan rendering ---
+function renderPlan(plan, tree) {
+  // Raw plan rows
+  const raw = document.getElementById('planRaw');
+  raw.innerHTML = plan.map(r =>
+    `<div class="plan-row type-${getNodeType(r.detail || '')}">
+      <span class="plan-id">${r.id ?? ''}</span>
+      <span class="plan-detail">${r.detail || ''}</span>
+    </div>`
+  ).join('');
+
+  // D3 tree visualization
+  renderD3Tree(tree);
+}
+
+function getNodeType(detail) {
+  const d = detail.toUpperCase();
+  if (d.includes('SCAN')) return 'scan';
+  if (d.includes('SEARCH') && d.includes('INDEX')) return 'index';
+  if (d.includes('SEARCH')) return 'search';
+  if (d.includes('USE TEMP') || d.includes('SORT')) return 'sort';
+  if (d.includes('SUBQUERY') || d.includes('CORRELATED')) return 'subquery';
+  return 'other';
+}
+
+function renderD3Tree(tree) {
+  const container = document.getElementById('planViz');
+  container.innerHTML = '';
+  if (!tree) return;
+
+  const width = container.offsetWidth || 700;
+  const height = 260;
+
+  const svg = d3.select('#planViz')
+    .append('svg')
+    .attr('width', width)
+    .attr('height', height);
+
+  const root = d3.hierarchy(tree, d => d.children);
+  const treeLayout = d3.tree().size([width - 80, height - 80]);
+  treeLayout(root);
+
+  const g = svg.append('g').attr('transform', 'translate(40,40)');
+
+  // Links
+  g.selectAll('.link')
+    .data(root.links())
+    .enter().append('path')
+    .attr('class', 'tree-link')
+    .attr('d', d3.linkVertical().x(d => d.x).y(d => d.y));
+
+  // Nodes
+  const node = g.selectAll('.node')
+    .data(root.descendants())
+    .enter().append('g')
+    .attr('class', d => `tree-node node-${d.data.type || 'other'}`)
+    .attr('transform', d => `translate(${d.x},${d.y})`);
+
+  node.append('circle').attr('r', 18);
+
+  node.append('text')
+    .attr('dy', 34)
+    .attr('text-anchor', 'middle')
+    .attr('class', 'node-label')
+    .text(d => d.data.label && d.data.label.length > 16
+      ? d.data.label.substring(0, 14) + '…'
+      : d.data.label);
+
+  // Tooltip on hover
+  node.append('title').text(d => d.data.detail || d.data.label);
+}
+
+// --- Suggestions ---
+function renderSuggestions(suggestions) {
+  const el = document.getElementById('suggestionsList');
+  if (!suggestions.length) {
+    el.innerHTML = '<div class="no-suggestions">✓ No major issues detected. Query looks clean.</div>';
+    return;
+  }
+  el.innerHTML = suggestions.map(s => `
+    <div class="suggestion-card sev-${s.severity}">
+      <div class="sugg-header">
+        <span class="sugg-type">${s.type.toUpperCase()}</span>
+        <span class="sugg-severity ${s.severity}">${s.severity.toUpperCase()}</span>
+      </div>
+      <div class="sugg-title">${s.title}</div>
+      <div class="sugg-detail">${s.detail}</div>
+      ${s.fix ? `<pre class="sugg-fix">${escapeHtml(s.fix)}</pre>` : ''}
+    </div>
+  `).join('');
+}
+
+// --- Data table ---
+function renderTable(results) {
+  const table = document.getElementById('dataTable');
+  if (!results.columns.length) {
+    table.innerHTML = '<tr><td class="empty-cell">No results.</td></tr>';
+    return;
+  }
+  const head = `<thead><tr>${results.columns.map(c => `<th>${c}</th>`).join('')}</tr></thead>`;
+  const body = `<tbody>${results.rows.map(row =>
+    `<tr>${row.map(cell =>
+      `<td>${cell === null ? '<span class="null-val">NULL</span>' : escapeHtml(String(cell))}</td>`
+    ).join('')}</tr>`
+  ).join('')}</tbody>`;
+  table.innerHTML = head + body;
+}
+
+// --- Tabs ---
+function switchTab(name) {
+  document.querySelectorAll('.tab').forEach((t, i) => {
+    const names = ['plan','explain','suggestions','data'];
+    t.classList.toggle('active', names[i] === name);
+  });
+  document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
+  document.getElementById('tab-' + name).classList.add('active');
+}
+
+function escapeHtml(str) {
+  return str.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+}
+
+// Load first sample on page load
+window.addEventListener('DOMContentLoaded', () => loadSample(0));
+</script>
+</body>
+</html>
